@@ -19,6 +19,7 @@ import imapclient
 import configparser
 import humanfriendly
 from email.utils import parseaddr
+from email.header import Header
 
 
 class ImapReconnect(Exception):
@@ -40,6 +41,36 @@ def sanitize_envelope_from(email_message, fallback):
                         % (email_message.get('From'), fallback))
         return fallback
     return addr
+
+
+def build_delivery_bytes(raw_message, extra_headers):
+    """Return the message exactly as fetched from IMAP, with extra header lines prepended.
+
+    The mail is NOT re-generated from the parsed email.message object. Python's
+    generator (as used by smtplib.send_message / Message.as_bytes) fails on
+    malformed mails, e.g. a multipart without a starting boundary that contains
+    raw 8-bit bytes: get_payload() turns the bytes into real unicode characters
+    and the BytesGenerator then raises UnicodeEncodeError ('ascii' codec can't
+    encode ...). Such a mail could never be delivered and was re-fetched forever.
+    Delivering the raw bytes also keeps every other mail byte-for-byte intact.
+    """
+    lines = b''
+    for name, value in extra_headers:
+        value = re.sub(r'[\r\n]+', ' ', str(value))
+        if not value.isascii():
+            value = Header(value, 'utf-8').encode(linesep='\r\n')
+        lines += ('%s: %s\r\n' % (name, value)).encode('ascii')
+    return lines + raw_message
+
+
+def delivery_mail_options(server, envelope_from, data):
+    """ESMTP/LMTP MAIL FROM options, as smtplib.send_message would set them."""
+    options = []
+    if server.has_extn('8bitmime') and any(b > 127 for b in data):
+        options.append('BODY=8BITMIME')
+    if not envelope_from.isascii() and server.has_extn('smtputf8'):
+        options.append('SMTPUTF8')
+    return options
 
 
 class Getmail(threading.Thread):
@@ -267,7 +298,11 @@ class Getmail(threading.Thread):
         #  email_message = email.message_from_bytes(message_data[b'RFC822'])
 
         for uid, message_data in self.imap.fetch(messages, parts).items():
-          email_message = email.message_from_bytes(message_data[bytes(parts, "utf-8")])
+          raw_message = message_data[bytes(parts, "utf-8")]
+          # Parsed only to read headers (From, Subject) for logging and the envelope
+          # sender; what gets scanned and delivered are the raw bytes (see
+          # build_delivery_bytes).
+          email_message = email.message_from_bytes(raw_message)
           #logging.info("%s,%s,%s" % (uid, email_message.get('From'), email_message.get('Subject')) )
 
           # Scan the attachments for viruses
@@ -285,7 +320,7 @@ class Getmail(threading.Thread):
                 return False
               #Send mail to check
               try:
-                email_bytes = email_message.as_bytes()
+                email_bytes = raw_message
                 #Send start frame
                 s.send(b'nINSTREAM\n')
                 # Calculate total length
@@ -315,7 +350,7 @@ class Getmail(threading.Thread):
           if virus_found:
             self.imap_delete_mail(uid)
           else:
-            if self.deliver_mail(email_message):
+            if self.deliver_mail(email_message, raw_message):
               if self.imap_move_enable:
                 self.imap_move_mail(uid)
               else:
@@ -339,18 +374,24 @@ class Getmail(threading.Thread):
         self.imap.move(uid, self.imap_move_folder)
         logging.info('IMAP move: move email to imap_move_folder (%s)' % (self.imap_move_folder) )
 
-    def deliver_mail(self, email_message):
+    def delivery_bytes(self, raw_message):
+        return build_delivery_bytes(raw_message, [
+            ('X-getmail-retrieved-from-mailbox-user', self.imap_username),
+            ('X-getmail-retrieved-from-mailbox-folder', self._current_fetch_folder),
+        ])
+
+    def deliver_mail(self, email_message, raw_message):
         result = False
         # select deliver protocol
         if self.send_protocol == "lmtp":
-          result = self.lmtp_deliver_mail(email_message)
+          result = self.lmtp_deliver_mail(email_message, raw_message)
         elif self.send_protocol == "smtp":
-          result = self.smtp_deliver_mail(email_message)
+          result = self.smtp_deliver_mail(email_message, raw_message)
         else:
           logging.error("Email deliver (Exception - send_message; no protocol selected)")
         return result
 
-    def lmtp_deliver_mail(self, email_message):
+    def lmtp_deliver_mail(self, email_message, raw_message):
         logging.info( "LMTP deliver: start -- LMTP host: %s:%s" % (self.lmtp_hostname, self.lmtp_port))
         try:
           try:
@@ -365,15 +406,15 @@ class Getmail(threading.Thread):
           if self.lmtp_debug:
             lmtp.set_debuglevel(1)
 
-          email_message['X-getmail-retrieved-from-mailbox-user'] = self.imap_username
-          email_message['X-getmail-retrieved-from-mailbox-folder'] = self._current_fetch_folder
-
           envelope_from = sanitize_envelope_from(email_message, self.lmtp_recipient)
+          data = self.delivery_bytes(raw_message)
 
           try:
-            lmtp.send_message(email_message, from_addr=envelope_from, to_addrs=self.lmtp_recipient)
+            lmtp.ehlo_or_helo_if_needed()
+            lmtp.sendmail(envelope_from, [self.lmtp_recipient], data,
+                          mail_options=delivery_mail_options(lmtp, envelope_from, data))
           except Exception as e:
-            logging.error("LMTP deliver (Exception - send_message): %s" % (e))
+            logging.error("LMTP deliver (Exception - sendmail): %s" % (e))
             traceback.print_exc()
             return False
           finally:
@@ -395,7 +436,7 @@ class Getmail(threading.Thread):
           logging.error(traceback.format_exc())
           return False
 
-    def smtp_deliver_mail(self, email_message):
+    def smtp_deliver_mail(self, email_message, raw_message):
         logging.info( "SMTP deliver: start -- SMTP host: %s:%s" % (self.smtp_hostname, self.smtp_port))
         try:
 
@@ -411,20 +452,18 @@ class Getmail(threading.Thread):
           if self.smtp_debug:
             smtp.set_debuglevel(1)
 
-          email_message['X-getmail-retrieved-from-mailbox-user'] = self.imap_username
-          email_message['X-getmail-retrieved-from-mailbox-folder'] = self._current_fetch_folder
-
           smtp.ehlo()
           smtp.starttls()
           smtp.ehlo()
 
           envelope_from = sanitize_envelope_from(email_message, self.smtp_recipient)
+          data = self.delivery_bytes(raw_message)
 
           try:
-            #https://docs.python.org/3/library/smtplib.html#smtplib.SMTP.send_message
-            smtp.send_message(email_message, from_addr=envelope_from, to_addrs=self.smtp_recipient)
+            smtp.sendmail(envelope_from, [self.smtp_recipient], data,
+                          mail_options=delivery_mail_options(smtp, envelope_from, data))
           except Exception as e:
-            logging.error("SMTP deliver (Exception - send_message): %s" % (e))
+            logging.error("SMTP deliver (Exception - sendmail): %s" % (e))
             traceback.print_exc()
             return False
           finally:
